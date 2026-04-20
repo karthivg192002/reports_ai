@@ -1,0 +1,107 @@
+version: '3.9'
+
+services:
+
+  # ── Model downloader ─────────────────────────────────────────────
+  llm-model-init:
+    image: alpine:3.20
+    container_name: reports_llm_model_init
+    restart: "no"
+    volumes:
+      - llm_models:/models
+    command: >
+      sh -c "apk add --no-cache wget ca-certificates &&
+      echo 'Checking model...' &&
+      if [ ! -f /models/phi-3-mini.gguf ]; then
+        echo 'Downloading model (2–5 mins)...' &&
+        wget -O /models/phi-3-mini.gguf https://huggingface.co/microsoft/Phi-3-mini-4k-instruct-gguf/resolve/main/Phi-3-mini-4k-instruct-q4.gguf &&
+        echo 'Download complete.';
+      else
+        echo 'Model already exists.';
+      fi &&
+      ls -lh /models"
+
+
+  # ── LLM Server ───────────────────────────────────────────────────
+  llm-server:
+    image: ghcr.io/abetlen/llama-cpp-python:latest
+    container_name: reports_llm_server
+    restart: unless-stopped
+    depends_on:
+      llm-model-init:
+        condition: service_completed_successfully
+    volumes:
+      - llm_models:/models
+    ports:
+      - "8081:8000"
+    command: >
+      python3 -m llama_cpp.server
+      --model /models/phi-3-mini.gguf
+      --host 0.0.0.0
+      --port 8000
+      --n_ctx 2048
+      --n_threads 4
+
+    # keep healthcheck ONLY for monitoring (not blocking)
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/v1/models')\""]
+      interval: 30s
+      timeout: 15s
+      retries: 20
+      start_period: 150s
+
+
+  # ── AI Engine ────────────────────────────────────────────────────
+  ai-engine:
+    build:
+      context: ./ai_engine
+      dockerfile: Dockerfile
+    container_name: reports_ai_engine
+    restart: unless-stopped
+
+    # ✅ FIX: remove service_healthy blocking
+    depends_on:
+      - llm-server
+
+    environment:
+      LLM_BASE_URL: http://llm-server:8000
+      LLM_MODEL: phi-3-mini
+      EMBEDDING_MODEL: all-MiniLM-L6-v2
+      CHROMA_PERSIST_DIR: /data/chroma_db
+      HISTORY_DB_PATH: /data/query_history.db
+      MAX_SCHEMA_TOKENS: "3000"
+      QUERY_TIMEOUT: "60"
+
+    volumes:
+      - ai_data:/data
+
+    ports:
+      - "8000:8000"
+
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+
+  # ── Frontend ─────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: reports_frontend
+    restart: unless-stopped
+
+    # ✅ FIX: remove service_healthy blocking
+    depends_on:
+      - ai-engine
+
+    ports:
+      - "3000:80"
+
+
+volumes:
+  llm_models:
+  ai_data:
